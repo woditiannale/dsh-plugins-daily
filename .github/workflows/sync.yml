@@ -1,0 +1,113 @@
+name: Sync DSH summary from WorkBuddy page
+
+on:
+  schedule:
+    - cron: '30 8 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: dsh-sync
+  cancel-in-progress: true
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch latest page from WorkBuddy
+        id: fetch
+        shell: bash
+        run: |
+          set -u
+          URL="https://dsh-plugins-daily.app.workbuddy.host/?sharecode=V2V4LDRMUZ"
+          ok=0
+          for i in 1 2 3 4 5; do
+            code=$(curl -sS -L -o /tmp/raw.html -w "%{http_code}" --max-time 60 "$URL" || true)
+            echo "attempt $i: HTTP $code, size $(wc -c < /tmp/raw.html 2>/dev/null || echo 0)"
+            if [ "$code" = "200" ] && [ "$(wc -c < /tmp/raw.html)" -gt 20000 ]; then
+              ok=1
+              break
+            fi
+            sleep 15
+          done
+          if [ "$ok" != "1" ]; then
+            echo "ERROR: could not fetch a valid page after 5 attempts" >&2
+            exit 1
+          fi
+
+      - name: Build public page and validate
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, re, sys
+          from pathlib import Path
+
+          raw = Path('/tmp/raw.html').read_text(encoding='utf-8')
+          m = re.search(r'const META = (\{.*?\});', raw)
+          if not m:
+              sys.exit('ERROR: META block not found - page format changed, abort')
+          try:
+              meta = json.loads(m.group(1))
+          except Exception as e:
+              sys.exit(f'ERROR: cannot parse META: {e}')
+
+          snap = meta.get('snapshot', '')
+          total = meta.get('total', 0)
+          if not re.fullmatch(r'\d{4}-\d{2}-\d{2}', snap):
+              sys.exit(f'ERROR: invalid snapshot date: {snap!r}')
+          if not isinstance(total, int) or total < 1:
+              sys.exit(f'ERROR: invalid total: {total!r}')
+          if 'const ITEMS' not in raw and '"n":' not in raw:
+              sys.exit('ERROR: plugin data missing, abort')
+
+          raw = re.sub(
+              r'<script async src="https://cdn\.jsdelivr\.net/npm/@tencent-ai/workbuddy-analytics@latest/lib/analytics\.global\.js"></script>\s*',
+              '', raw)
+
+          inject = (
+              '<meta name="description" content="DeepSeek Harness (DSH) 插件与技能每日榜单汇总表：'
+              'Top100 收录、成人/越狱插件过滤、人工标注字段补全、每日新增对比与自动分类。">\n'
+              '<meta name="keywords" content="DeepSeek Harness,DSH,插件,技能,AI Agent,榜单,汇总表">\n'
+              '<link rel="canonical" href="https://woditiannale.github.io/dsh-plugins-daily/">\n'
+              '<script type="application/ld+json">\n'
+              + json.dumps({
+                  '@context': 'https://schema.org',
+                  '@type': 'Dataset',
+                  'name': 'DeepSeek Harness (DSH) 插件与技能汇总表',
+                  'description': '每日抓取 DeepSeek Harness (DSH) 插件榜单 Top100，过滤成人向/越狱破甲插件，用人工标注库补全字段，并与昨日快照对比得出今日新增。',
+                  'dateModified': snap,
+                  'variableMeasured': ['收录总数', '今日新增', '过滤数量', '自动分类数量'],
+              }, ensure_ascii=False)
+              + '\n</script>\n'
+          )
+          if 'rel="canonical"' not in raw:
+              raw = raw.replace('</title>', '</title>\n' + inject, 1)
+
+          Path('index.html').write_text(raw, encoding='utf-8')
+
+          sm = Path('sitemap.xml').read_text(encoding='utf-8')
+          sm = re.sub(r'<lastmod>\d{4}-\d{2}-\d{2}</lastmod>',
+                      f'<lastmod>{snap}</lastmod>', sm)
+          Path('sitemap.xml').write_text(sm, encoding='utf-8')
+
+          print(f'OK snapshot={snap} total={total} bytes={len(raw)}')
+          PY
+
+      - name: Commit and push if changed
+        shell: bash
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add index.html sitemap.xml
+          if git diff --cached --quiet; then
+            echo "No content change, skip commit."
+          else
+            msg=$(python3 -c "import re,pathlib,json; s=pathlib.Path('index.html').read_text(); m=re.search(r'const META = (\{.*?\});',s); print((json.loads(m.group(1)) if m else {}).get('snapshot','daily'))" 2>/dev/null || echo daily)
+            git commit -m "chore: sync DSH summary snapshot $msg"
+            git push
+            echo "Pushed update for snapshot $msg"
+          fi
